@@ -193,10 +193,12 @@ _DEFAULTS: dict[str, dict[str, Any]] = {
     "ocp": {
         "t_eq": 0.0,
         "t_run": 60.0,
-        "t_interval": 1.0,
+        "t_interval": 0.1,
     },
     "eis": {
         "t_eq": 0.0,
+        "use_ocp": False,
+        "t_ocp": 10.0,
         "e_dc": 0.0,
         "e_ac": 0.01,
         "freq_start": 100000.0,
@@ -251,6 +253,28 @@ _DEFAULTS: dict[str, dict[str, Any]] = {
         "t_eq": 0.0,
         "e_dc": 0.2,
         "t_run": 300.0,
+        "t_interval": 0.1,
+        "cr": "100u",
+    },
+    # Multistep amperometry — up to 6 potential steps, each with
+    # independent potential (e_step_N) and duration (t_step_N).
+    # Only the first n_steps steps are executed.
+    "msa": {
+        "t_eq": 0.0,
+        "n_steps": 3,
+        "n_cycles": 1,
+        "e_step_1": 0.2,
+        "t_step_1": 10.0,
+        "e_step_2": 0.0,
+        "t_step_2": 5.0,
+        "e_step_3": 0.4,
+        "t_step_3": 10.0,
+        "e_step_4": 0.0,
+        "t_step_4": 10.0,
+        "e_step_5": 0.0,
+        "t_step_5": 10.0,
+        "e_step_6": 0.0,
+        "t_step_6": 10.0,
         "t_interval": 0.1,
         "cr": "100u",
     },
@@ -315,18 +339,34 @@ def _preamble(params: dict[str, Any]) -> list[str]:
 
 
 def _preamble_eis(params: dict[str, Any]) -> list[str]:
-    """Build preamble for EIS (high-speed mode required)."""
+    """Build preamble for EIS (high-speed mode required).
+
+    When ``use_ocp`` is True, extra OCP variables are declared and
+    ``cell_off`` is emitted (meas_loop_ocp requires the cell to be off).
+    Otherwise the cell state is left to the body (_gen_eis).
+
+    Note: cell_on is intentionally omitted for the non-OCP path. It is
+    deferred to _gen_eis so the potentiostat activates only after the MUX
+    GPIO channel is selected and the DC bias is applied. Turning the cell
+    on before any electrode is connected causes the instrument to latch
+    onto cable/parasitic impedance.
+    """
+    use_ocp = bool(params.get("use_ocp", False))
+    cr = params.get("cr", "100u")
     lines: list[str] = []
     lines.append("e")
-    cr = params.get("cr", "100u")
     lines.append("var p")
     lines.append("var c")
+    if use_ocp:
+        lines.append("var ocp_t")
+        lines.append("var ocp_iv")
     lines.append("set_pgstat_chan 1")
     lines.append("set_pgstat_mode 0")
     lines.append("set_pgstat_chan 0")
     lines.append("set_pgstat_mode 3")  # high speed for EIS
     lines.append(f"set_autoranging {cr} {cr}")
-    lines.append("cell_on")
+    if use_ocp:
+        lines.append("cell_off")  # meas_loop_ocp requires cell off
     return lines
 
 
@@ -350,18 +390,22 @@ def _preamble_galvano(params: dict[str, Any]) -> list[str]:
 
 
 def _preamble_ocp() -> list[str]:
-    """Build preamble for OCP (no cell_on, open circuit).
+    """Build preamble for OCP.
 
-    Configures chan 1 off, chan 0 in high-impedance mode.
+    Per PalmSens example: mode 3 (high-speed), cell_off required.
+    Declares ocp_iv and ocp_t as the interval/time variables used by
+    meas_loop_ocp (which takes variable args, not literals).
     """
     lines: list[str] = []
     lines.append("e")
     lines.append("var p")
-    lines.append("var c")
+    lines.append("var ocp_iv")
+    lines.append("var ocp_t")
     lines.append("set_pgstat_chan 1")
     lines.append("set_pgstat_mode 0")
     lines.append("set_pgstat_chan 0")
-    lines.append("set_pgstat_mode 2")
+    lines.append("set_pgstat_mode 3")
+    lines.append("cell_off")
     return lines
 
 
@@ -571,12 +615,22 @@ def _gen_cp(params: dict[str, Any]) -> list[str]:
 
 
 def _gen_ocp(params: dict[str, Any]) -> list[str]:
-    """Generate meas_loop_ocp script body."""
+    """Generate meas_loop_ocp script body.
+
+    Per PalmSens example (MSLoopExample011), meas_loop_ocp takes three
+    variable arguments: <potential_var> <interval_var> <time_var>.
+    The interval and time must be pre-stored via store_var.
+    Cell must be off (set in _preamble_ocp); pgstat mode 3 required.
+    """
     t_run = _format_si(params.get("t_run", 60.0))
-    t_interval = _format_si(params.get("t_interval", 1.0))
+    t_interval = _format_si(params.get("t_interval", 0.1))
     lines: list[str] = []
-    lines.append(f"meas_loop_ocp p c {t_run} {t_interval}")
-    lines.extend(_indent(_pck_potentiometry()))
+    lines.append(f"store_var ocp_iv {t_interval} aa")
+    lines.append(f"store_var ocp_t {t_run} aa")
+    lines.append("meas_loop_ocp p ocp_iv ocp_t")
+    lines.append("  pck_start")
+    lines.append("  pck_add p")
+    lines.append("  pck_end")
     lines.append("endloop")
     return lines
 
@@ -584,24 +638,45 @@ def _gen_ocp(params: dict[str, Any]) -> list[str]:
 def _gen_eis(params: dict[str, Any]) -> list[str]:
     """Generate meas_loop_eis script body.
 
-    EIS uses 3 variables (h, r, j) not the standard (p, c).
-    DC potential is set via set_e before the loop, not as
-    an argument to meas_loop_eis. The manual (v1.6 p36) shows:
-        meas_loop_eis h r j <e_ac> <freq_start> <freq_end> <n_freq> <eis_opt>
+    When ``use_ocp`` is True, an OCP measurement loop runs first and the
+    last measured potential is used as the DC bias (``set_e p``).
+    Otherwise the explicit ``e_dc`` parameter sets the DC bias.
+
+    cell_on is placed here (after set_e / set_e p) so the potentiostat
+    activates only after the MUX GPIO channel is selected and the DC bias
+    is applied. n_freq and eis_opt carry the ``i`` suffix required for
+    integer arguments in MethodSCRIPT.
     """
-    e_dc = _format_si(params.get("e_dc", 0.0))
+    use_ocp = bool(params.get("use_ocp", False))
     e_ac = _format_si(params.get("e_ac", 0.01))
     freq_start = _format_si(params.get("freq_start", 100000.0))
     freq_end = _format_si(params.get("freq_end", 0.1))
     n_freq = int(params.get("n_freq", 50))
     lines: list[str] = []
-    lines.append(f"set_e {e_dc}")
+
+    if use_ocp:
+        t_ocp = _format_si(params.get("t_ocp", 10.0))
+        t_interval = _format_si(0.1)  # 100 ms OCP sampling interval
+        lines.append(f"store_var ocp_iv {t_interval} aa")
+        lines.append(f"store_var ocp_t {t_ocp} aa")
+        lines.append("meas_loop_ocp p ocp_iv ocp_t")
+        lines.append("  pck_start")
+        lines.append("  pck_add p")
+        lines.append("  pck_end")
+        lines.append("endloop")
+        lines.append("set_e p")  # last OCP value → DC bias
+    else:
+        e_dc = _format_si(params.get("e_dc", 0.0))
+        lines.append(f"set_e {e_dc}")
+
+    lines.append("cell_on")
     lines.append(
         f"meas_loop_eis h r j {e_ac}"
-        f" {freq_start} {freq_end} {n_freq} 0"
+        f" {freq_start} {freq_end} {n_freq}i 0i"
     )
     lines.extend(_indent(_pck_eis()))
     lines.append("endloop")
+    lines.append("cell_off")
     return lines
 
 
@@ -616,7 +691,7 @@ def _gen_geis(params: dict[str, Any]) -> list[str]:
     lines.append(f"set_i {i_dc}")
     lines.append(
         f"meas_loop_geis h r j {i_ac}"
-        f" {freq_start} {freq_end} {n_freq} 0"
+        f" {freq_start} {freq_end} {n_freq}i 0i"
     )
     lines.extend(_indent(_pck_eis()))
     lines.append("endloop")
@@ -694,6 +769,44 @@ def _gen_fcv(params: dict[str, Any]) -> list[str]:
     return lines
 
 
+def _gen_msa(params: dict[str, Any]) -> list[str]:
+    """Generate multistep amperometry script body.
+
+    Chains ``n_steps`` consecutive ``meas_loop_ca`` blocks, each with its
+    own potential (``e_step_N``) and duration (``t_step_N``).  When
+    ``n_cycles > 1`` the whole step chain is wrapped in a
+    ``loop n < n_cyclesi`` block (requires ``var n`` in the preamble,
+    injected by ``generate()``).
+
+    Steps beyond ``n_steps`` are ignored; the maximum supported is 6.
+    """
+    n_steps = max(1, min(int(params.get("n_steps", 3)), 6))
+    n_cycles = max(1, int(params.get("n_cycles", 1)))
+    t_interval = _format_si(float(params.get("t_interval", 0.1)))
+
+    # Build the inner step chain
+    step_lines: list[str] = []
+    for i in range(1, n_steps + 1):
+        e = _format_si(float(params.get(f"e_step_{i}", 0.0)))
+        t = _format_si(float(params.get(f"t_step_{i}", 10.0)))
+        step_lines.append(f"meas_loop_ca p c {e} {t_interval} {t}")
+        step_lines.extend(_indent(_pck_amperometry()))
+        step_lines.append("endloop")
+
+    if n_cycles == 1:
+        return step_lines
+
+    # Wrap in a cycle loop (var n declared by generate())
+    lines: list[str] = []
+    lines.append("store_var n 0i aa")
+    lines.append(f"loop n < {_format_int(n_cycles)}")
+    for sl in step_lines:
+        lines.append(f"  {sl}")
+    lines.append("  add_var n 1i")
+    lines.append("endloop")
+    return lines
+
+
 # --- MUX-alternating techniques ---
 
 
@@ -739,6 +852,7 @@ _TECHNIQUE_REGISTRY: dict[str, tuple] = {
     "lsp": (_gen_lsp, _preamble),
     "fcv": (_gen_fcv, _preamble),
     "ca_alt_mux": (_gen_ca_alt_mux, _preamble),
+    "msa": (_gen_msa, _preamble),
 }
 
 
@@ -807,6 +921,10 @@ def generate(
         for v in ("var j", "var r", "var h"):
             script_lines.insert(insert_idx, v)
 
+    # EIS with OCP pre-measurement has two loops per channel (OCP + EIS)
+    if technique == "eis" and bool(merged.get("use_ocp", False)):
+        params["n_scans"] = 2
+
     # SWV requires 4 output vars: p (potential), c (net current),
     # f (forward current), r (reverse current).  Only p and c are
     # added to packets; f and r are needed by the command syntax.
@@ -823,6 +941,21 @@ def generate(
     # Pre-measurement equilibration wait (applied to all techniques
     # except PAD which has its own internal equilibration sequence)
     t_eq = float(merged.get("t_eq", 0.0))
+
+    # MSA: communicate step×cycle count to the engine via n_scans so
+    # the existing loop-counter logic (scan_counter >= n_scans → advance
+    # channel) works without any engine changes.
+    if technique == "msa":
+        n_steps = max(1, min(int(merged.get("n_steps", 3)), 6))
+        n_cycles = max(1, int(merged.get("n_cycles", 1)))
+        params["n_scans"] = n_steps * n_cycles
+        # Inject var n for the cycle loop counter when n_cycles > 1
+        if n_cycles > 1:
+            insert_idx = 0
+            for idx, line in enumerate(script_lines):
+                if line.startswith("var "):
+                    insert_idx = idx + 1
+            script_lines.insert(insert_idx, "var n")
 
     # Build technique body
     body = body_gen(merged)
@@ -905,7 +1038,7 @@ def generate(
 # Techniques verified against hardware during validation session.
 # Other techniques remain in the registry but are hidden from the GUI
 # until they are validated.
-_VERIFIED_TECHNIQUES = {"cv", "ca", "ca_alt_mux", "eis", "dpv", "swv"}
+_VERIFIED_TECHNIQUES = {"cv", "ca", "ca_alt_mux", "eis", "dpv", "swv", "msa"}
 
 
 def supported_techniques() -> list[str]:

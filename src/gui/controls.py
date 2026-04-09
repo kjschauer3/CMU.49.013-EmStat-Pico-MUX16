@@ -17,7 +17,7 @@ import logging
 import os
 from typing import Any, Optional
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, QPoint, pyqtSignal
 from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -28,6 +28,7 @@ from PyQt6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -63,6 +64,7 @@ _TECHNIQUE_LABELS: dict[str, str] = {
     "ca_alt_mux": "CA (MUX-Alternating)",
     "cp_alt_mux": "CP (MUX-Alternating)",
     "ocp_alt_mux": "OCP (MUX-Alternating)",
+    "msa": "Multistep Amperometry (MSA)",
 }
 
 # Parameter display names and units for spin box labels
@@ -86,6 +88,8 @@ _PARAM_LABELS: dict[str, tuple[str, str]] = {
     "t_cond": ("t conditioning", "s"),
     "t_dep": ("t deposition", "s"),
     "t_eq": ("t equilibration", "s"),
+    "use_ocp": ("Use OCP as DC bias", ""),
+    "t_ocp": ("OCP measurement time", "s"),
     "amplitude": ("Amplitude", "V"),
     "frequency": ("Frequency", "Hz"),
     "freq_start": ("Freq start", "Hz"),
@@ -95,6 +99,20 @@ _PARAM_LABELS: dict[str, tuple[str, str]] = {
     "n_scans": ("# Scans", ""),
     "n_freq": ("# Frequencies", ""),
     "cr": ("Current range", ""),
+    "n_steps": ("# Steps (1-6)", ""),
+    "n_cycles": ("# Cycles", ""),
+    "e_step_1": ("E step 1", "V"),
+    "t_step_1": ("t step 1", "s"),
+    "e_step_2": ("E step 2", "V"),
+    "t_step_2": ("t step 2", "s"),
+    "e_step_3": ("E step 3", "V"),
+    "t_step_3": ("t step 3", "s"),
+    "e_step_4": ("E step 4", "V"),
+    "t_step_4": ("t step 4", "s"),
+    "e_step_5": ("E step 5", "V"),
+    "t_step_5": ("t step 5", "s"),
+    "e_step_6": ("E step 6", "V"),
+    "t_step_6": ("t step 6", "s"),
 }
 
 # Current range options for combo box
@@ -124,48 +142,57 @@ class ConnectionPanel(QGroupBox):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__("Connection", parent)
         self._connected = False
+        self.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed
+        )
         self._setup_ui()
 
     def _setup_ui(self) -> None:
         """Build the panel layout."""
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 10, 6, 6)
+        layout.setSpacing(4)
 
-        # Port selection row
-        port_row = QHBoxLayout()
-        port_row.addWidget(QLabel("Port:"))
+        # Port + connect row (all on one line)
+        row1 = QHBoxLayout()
+        row1.setSpacing(4)
         self._port_combo = QComboBox()
         self._port_combo.setEditable(True)
-        self._port_combo.setMinimumWidth(120)
-        port_row.addWidget(self._port_combo, 1)
+        self._port_combo.setFixedHeight(26)
+        row1.addWidget(self._port_combo, 1)
 
-        self._refresh_btn = QPushButton("Refresh")
+        self._refresh_btn = QPushButton("↺")
+        self._refresh_btn.setFixedSize(26, 26)
         self._refresh_btn.setToolTip("Scan for available COM ports")
         self._refresh_btn.clicked.connect(self.refresh_ports)
-        port_row.addWidget(self._refresh_btn)
-        layout.addLayout(port_row)
+        row1.addWidget(self._refresh_btn)
 
-        # Connect / Disconnect buttons
-        btn_row = QHBoxLayout()
         self._connect_btn = QPushButton("Connect")
+        self._connect_btn.setObjectName("start_btn")
+        self._connect_btn.setFixedHeight(26)
         self._connect_btn.clicked.connect(self._on_connect_clicked)
-        btn_row.addWidget(self._connect_btn)
+        row1.addWidget(self._connect_btn)
 
         self._disconnect_btn = QPushButton("Disconnect")
+        self._disconnect_btn.setFixedHeight(26)
         self._disconnect_btn.setEnabled(False)
         self._disconnect_btn.clicked.connect(self._on_disconnect_clicked)
-        btn_row.addWidget(self._disconnect_btn)
-        layout.addLayout(btn_row)
+        row1.addWidget(self._disconnect_btn)
+        layout.addLayout(row1)
 
-        # Status indicator + firmware version
-        status_row = QHBoxLayout()
-        self._status_label = QLabel("Disconnected")
-        self._status_label.setStyleSheet("color: #888; font-weight: bold;")
-        status_row.addWidget(self._status_label)
-        layout.addLayout(status_row)
-
-        self._firmware_label = QLabel("Firmware: —")
-        self._firmware_label.setStyleSheet("color: #666; font-size: 11px;")
-        layout.addWidget(self._firmware_label)
+        # Status + firmware on one line
+        row2 = QHBoxLayout()
+        row2.setSpacing(6)
+        self._status_label = QLabel("● Disconnected")
+        self._status_label.setStyleSheet(
+            "color: #8e8e93; font-weight: 600; font-size: 11px;"
+        )
+        row2.addWidget(self._status_label)
+        self._firmware_label = QLabel("")
+        self._firmware_label.setStyleSheet("color: #aeaeb2; font-size: 10px;")
+        row2.addWidget(self._firmware_label)
+        row2.addStretch()
+        layout.addLayout(row2)
 
         # Initial port scan
         self.refresh_ports()
@@ -173,14 +200,45 @@ class ConnectionPanel(QGroupBox):
     # ---- Public API ------------------------------------------------------
 
     def refresh_ports(self) -> None:
-        """Scan system for available serial ports and update combo box."""
+        """Scan system for available serial ports and update combo box.
+
+        On macOS, ``cu.*`` ports are listed before ``tty.*`` ports and
+        ``tty.*`` counterparts of ``cu.*`` devices are hidden to avoid
+        duplicates (``cu.*`` is the correct port for outgoing connections).
+        """
         self._port_combo.clear()
         try:
             from serial.tools.list_ports import comports
+            import sys
 
-            ports = sorted(comports(), key=lambda p: p.device)
+            ports = list(comports())
+
+            if sys.platform == "darwin":
+                # On macOS hide tty.* ports that have a cu.* counterpart
+                cu_devices = {
+                    p.device.replace("/dev/cu.", "/dev/tty.")
+                    for p in ports
+                    if p.device.startswith("/dev/cu.")
+                }
+                ports = [
+                    p for p in ports
+                    if not (
+                        p.device.startswith("/dev/tty.")
+                        and p.device in cu_devices
+                    )
+                ]
+                # Sort: cu.* first, then everything else
+                ports.sort(
+                    key=lambda p: (
+                        0 if p.device.startswith("/dev/cu.") else 1,
+                        p.device,
+                    )
+                )
+            else:
+                ports.sort(key=lambda p: p.device)
+
             for port_info in ports:
-                label = f"{port_info.device}"
+                label = port_info.device
                 if port_info.description and port_info.description != "n/a":
                     label += f" — {port_info.description}"
                 self._port_combo.addItem(label, port_info.device)
@@ -210,12 +268,11 @@ class ConnectionPanel(QGroupBox):
         self._disconnect_btn.setEnabled(True)
         self._port_combo.setEnabled(False)
         self._refresh_btn.setEnabled(False)
-        self._status_label.setText("Connected")
+        self._status_label.setText("● Connected")
         self._status_label.setStyleSheet(
-            "color: #2ca02c; font-weight: bold;"
+            "color: #34c759; font-weight: 700; font-size: 12px;"
         )
-        if firmware:
-            self._firmware_label.setText(f"Firmware: {firmware}")
+        self._firmware_label.setText(firmware if firmware else "")
 
     def set_disconnected(self) -> None:
         """Update UI to reflect a disconnected state."""
@@ -224,11 +281,11 @@ class ConnectionPanel(QGroupBox):
         self._disconnect_btn.setEnabled(False)
         self._port_combo.setEnabled(True)
         self._refresh_btn.setEnabled(True)
-        self._status_label.setText("Disconnected")
+        self._status_label.setText("● Disconnected")
         self._status_label.setStyleSheet(
-            "color: #888; font-weight: bold;"
+            "color: #8e8e93; font-weight: 600; font-size: 12px;"
         )
-        self._firmware_label.setText("Firmware: —")
+        self._firmware_label.setText("")
 
     def set_error(self, message: str) -> None:
         """Display an error state.
@@ -236,9 +293,9 @@ class ConnectionPanel(QGroupBox):
         Args:
             message: Short error description to show.
         """
-        self._status_label.setText(f"Error: {message}")
+        self._status_label.setText(f"● {message}")
         self._status_label.setStyleSheet(
-            "color: #d62728; font-weight: bold;"
+            "color: #ff3b30; font-weight: 700; font-size: 12px;"
         )
 
     @property
@@ -288,11 +345,15 @@ class TechniquePanel(QGroupBox):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__("Technique", parent)
         self._param_widgets: dict[str, QWidget] = {}
+        self.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding
+        )
         self._setup_ui()
 
     def _setup_ui(self) -> None:
         """Build the panel layout."""
         layout = QVBoxLayout(self)
+        layout.setSpacing(6)
 
         # Preset selector
         preset_row = QHBoxLayout()
@@ -340,10 +401,13 @@ class TechniquePanel(QGroupBox):
         selector_row.addWidget(self._technique_combo, 1)
         layout.addLayout(selector_row)
 
-        # Scrollable parameter area
+        # Scrollable parameter area — expands to fill available dock space
         self._param_area = QScrollArea()
         self._param_area.setWidgetResizable(True)
         self._param_area.setFrameShape(QScrollArea.Shape.NoFrame)
+        self._param_area.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+        )
         self._param_container = QWidget()
         self._param_layout = QGridLayout(self._param_container)
         self._param_layout.setContentsMargins(0, 4, 0, 0)
@@ -374,7 +438,9 @@ class TechniquePanel(QGroupBox):
         """
         params: dict[str, Any] = {}
         for name, widget in self._param_widgets.items():
-            if isinstance(widget, QDoubleSpinBox):
+            if isinstance(widget, QCheckBox):
+                params[name] = widget.isChecked()
+            elif isinstance(widget, QDoubleSpinBox):
                 params[name] = widget.value()
             elif isinstance(widget, QSpinBox):
                 params[name] = widget.value()
@@ -406,7 +472,9 @@ class TechniquePanel(QGroupBox):
             widget = self._param_widgets.get(name)
             if widget is None:
                 continue
-            if isinstance(widget, QDoubleSpinBox):
+            if isinstance(widget, QCheckBox):
+                widget.setChecked(bool(value))
+            elif isinstance(widget, QDoubleSpinBox):
                 widget.setValue(float(value))
             elif isinstance(widget, QSpinBox):
                 widget.setValue(int(value))
@@ -515,6 +583,13 @@ class TechniquePanel(QGroupBox):
             )
             return combo
 
+        # bool must be checked before int because bool is a subclass of int
+        if isinstance(default, bool):
+            cb = QCheckBox()
+            cb.setChecked(bool(default))
+            cb.stateChanged.connect(lambda: self.params_changed.emit())
+            return cb
+
         if isinstance(default, int):
             spin = QSpinBox()
             spin.setRange(0, 10000)
@@ -560,104 +635,185 @@ def _guess_step(value: float) -> float:
 
 
 # =======================================================================
+# _ChannelPopup — floating channel picker
+# =======================================================================
+
+
+class _ChannelPopup(QFrame):
+    """Floating 4×4 channel picker that appears below the trigger button.
+
+    Signals:
+        channels_changed(list): Re-emitted whenever any checkbox toggles.
+    """
+
+    channels_changed = pyqtSignal(list)
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent, Qt.WindowType.Popup)
+        self._checkboxes: list[QCheckBox] = []
+        self.setStyleSheet(
+            "QFrame { background: #ffffff; border: 1px solid #d2d2d7; "
+            "border-radius: 10px; } "
+            "QCheckBox { font-size: 12px; spacing: 4px; }"
+        )
+        self._setup_ui()
+
+    def _setup_ui(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(12, 10, 12, 10)
+        outer.setSpacing(8)
+
+        # 4×4 grid
+        grid = QGridLayout()
+        grid.setSpacing(6)
+        for i in range(16):
+            cb = QCheckBox(f"CH{i + 1}")
+            cb.setChecked(i == 0)
+            cb.toggled.connect(self._on_toggled)
+            grid.addWidget(cb, i // 4, i % 4)
+            self._checkboxes.append(cb)
+        outer.addLayout(grid)
+
+        # All / None
+        sep = QFrame()
+        sep.setFrameShape(QFrame.Shape.HLine)
+        sep.setStyleSheet("background:#e5e5ea; border:none; max-height:1px;")
+        outer.addWidget(sep)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+        all_btn = QPushButton("All")
+        all_btn.setFixedHeight(26)
+        all_btn.clicked.connect(self._select_all)
+        none_btn = QPushButton("None")
+        none_btn.setFixedHeight(26)
+        none_btn.clicked.connect(self._select_none)
+        btn_row.addWidget(all_btn)
+        btn_row.addWidget(none_btn)
+        outer.addLayout(btn_row)
+
+    def selected_channels(self) -> list[int]:
+        return [i + 1 for i, cb in enumerate(self._checkboxes) if cb.isChecked()]
+
+    def set_channels(self, channels: list[int]) -> None:
+        for i, cb in enumerate(self._checkboxes):
+            cb.blockSignals(True)
+            cb.setChecked((i + 1) in channels)
+            cb.blockSignals(False)
+        self.channels_changed.emit(self.selected_channels())
+
+    def _on_toggled(self) -> None:
+        self.channels_changed.emit(self.selected_channels())
+
+    def _select_all(self) -> None:
+        for cb in self._checkboxes:
+            cb.blockSignals(True)
+            cb.setChecked(True)
+            cb.blockSignals(False)
+        self.channels_changed.emit(self.selected_channels())
+
+    def _select_none(self) -> None:
+        for cb in self._checkboxes:
+            cb.blockSignals(True)
+            cb.setChecked(False)
+            cb.blockSignals(False)
+        self.channels_changed.emit(self.selected_channels())
+
+
+# =======================================================================
 # ChannelPanel
 # =======================================================================
 
 
 class ChannelPanel(QGroupBox):
-    """4x4 grid of channel checkboxes (CH1-CH16) with batch controls.
+    """Compact channel selector: one button opens a floating picker popup.
 
     Signals:
-        channels_changed(list): Emitted with the list of selected
-            1-indexed channel numbers whenever any checkbox toggles.
+        channels_changed(list): Emitted with selected 1-indexed channel
+            numbers whenever the selection changes.
     """
 
     channels_changed = pyqtSignal(list)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__("Channels", parent)
-        self._checkboxes: list[QCheckBox] = []
+        self._popup: Optional[_ChannelPopup] = None
+        self.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed
+        )
         self._setup_ui()
 
     def _setup_ui(self) -> None:
-        """Build the 4x4 checkbox grid with Select All / None buttons."""
-        layout = QVBoxLayout(self)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(6, 10, 6, 6)
+        layout.setSpacing(4)
 
-        # 4x4 grid
-        grid = QGridLayout()
-        grid.setSpacing(4)
-        for i in range(16):
-            row = i // 4
-            col = i % 4
-            cb = QCheckBox(f"CH{i + 1}")
-            cb.setChecked(i == 0)  # CH1 checked by default
-            cb.toggled.connect(self._on_checkbox_toggled)
-            grid.addWidget(cb, row, col)
-            self._checkboxes.append(cb)
-        layout.addLayout(grid)
-
-        # Select all / none buttons
-        btn_row = QHBoxLayout()
-        self._select_all_btn = QPushButton("Select All")
-        self._select_all_btn.clicked.connect(self.select_all)
-        btn_row.addWidget(self._select_all_btn)
-
-        self._select_none_btn = QPushButton("Select None")
-        self._select_none_btn.clicked.connect(self.select_none)
-        btn_row.addWidget(self._select_none_btn)
-        layout.addLayout(btn_row)
+        self._pick_btn = QPushButton("CH 1  ▾")
+        self._pick_btn.setFixedHeight(26)
+        self._pick_btn.setToolTip("Click to choose channels")
+        self._pick_btn.clicked.connect(self._show_popup)
+        layout.addWidget(self._pick_btn, 1)
 
     # ---- Public API ------------------------------------------------------
 
     def selected_channels(self) -> list[int]:
-        """Return the list of 1-indexed selected channel numbers.
-
-        Returns:
-            Sorted list of channel numbers (e.g., ``[1, 3, 5]``).
-        """
-        return [
-            i + 1
-            for i, cb in enumerate(self._checkboxes)
-            if cb.isChecked()
-        ]
+        """Return the list of 1-indexed selected channel numbers."""
+        if self._popup is None:
+            return [1]
+        return self._popup.selected_channels()
 
     def select_all(self) -> None:
         """Check all 16 channel checkboxes."""
-        for cb in self._checkboxes:
-            cb.blockSignals(True)
-            cb.setChecked(True)
-            cb.blockSignals(False)
-        self._emit_channels_changed()
+        if self._popup:
+            self._popup._select_all()
+            self._update_button_label()
 
     def select_none(self) -> None:
-        """Uncheck all 16 channel checkboxes."""
-        for cb in self._checkboxes:
-            cb.blockSignals(True)
-            cb.setChecked(False)
-            cb.blockSignals(False)
-        self._emit_channels_changed()
+        """Uncheck all channel checkboxes."""
+        if self._popup:
+            self._popup._select_none()
+            self._update_button_label()
 
     def set_channels(self, channels: list[int]) -> None:
-        """Programmatically set which channels are checked.
-
-        Args:
-            channels: List of 1-indexed channel numbers to check.
-        """
-        for i, cb in enumerate(self._checkboxes):
-            cb.blockSignals(True)
-            cb.setChecked((i + 1) in channels)
-            cb.blockSignals(False)
-        self._emit_channels_changed()
+        """Programmatically set which channels are checked."""
+        self._ensure_popup()
+        self._popup.set_channels(channels)
+        self._update_button_label()
 
     # ---- Internal --------------------------------------------------------
 
-    def _on_checkbox_toggled(self, checked: bool) -> None:
-        """Handle any channel checkbox toggle."""
-        self._emit_channels_changed()
+    def _ensure_popup(self) -> None:
+        if self._popup is None:
+            self._popup = _ChannelPopup(self)
+            self._popup.channels_changed.connect(self._on_channels_changed)
 
-    def _emit_channels_changed(self) -> None:
-        """Emit channels_changed with the current selection."""
-        self.channels_changed.emit(self.selected_channels())
+    def _show_popup(self) -> None:
+        self._ensure_popup()
+        # Position below the button
+        btn_bottom_left = self._pick_btn.mapToGlobal(
+            QPoint(0, self._pick_btn.height())
+        )
+        self._popup.adjustSize()
+        self._popup.move(btn_bottom_left)
+        self._popup.show()
+        self._popup.raise_()
+
+    def _on_channels_changed(self, channels: list[int]) -> None:
+        self._update_button_label()
+        self.channels_changed.emit(channels)
+
+    def _update_button_label(self) -> None:
+        channels = self.selected_channels()
+        n = len(channels)
+        if n == 0:
+            label = "No channels  ▾"
+        elif n == 1:
+            label = f"CH {channels[0]}  ▾"
+        elif n == 16:
+            label = "All channels  ▾"
+        else:
+            label = f"{n} channels  ▾"
+        self._pick_btn.setText(label)
 
 
 # =======================================================================
@@ -691,63 +847,71 @@ class MeasurementControlPanel(QGroupBox):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__("Measurement", parent)
         self._auto_save_dir: str = ""
+        self.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed
+        )
         self._setup_ui()
         self.set_idle()
 
     def _setup_ui(self) -> None:
         """Build the button layout."""
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 10, 6, 6)
+        layout.setSpacing(4)
 
-        # Top row: Start / Stop
-        top_row = QHBoxLayout()
-        self._start_btn = QPushButton("Start")
-        self._start_btn.setStyleSheet(
-            "QPushButton { background-color: #2ca02c; color: white; "
-            "font-weight: bold; padding: 6px; }"
-        )
+        # Row 1: Start / Stop / Halt / Resume + run name
+        row1 = QHBoxLayout()
+        row1.setSpacing(4)
+
+        self._start_btn = QPushButton("▶ Start")
+        self._start_btn.setObjectName("start_btn")
+        self._start_btn.setFixedHeight(26)
         self._start_btn.clicked.connect(self.start_requested.emit)
-        top_row.addWidget(self._start_btn)
+        row1.addWidget(self._start_btn)
 
-        self._stop_btn = QPushButton("Stop")
-        self._stop_btn.setStyleSheet(
-            "QPushButton { background-color: #d62728; color: white; "
-            "font-weight: bold; padding: 6px; }"
-        )
+        self._stop_btn = QPushButton("■ Stop")
+        self._stop_btn.setObjectName("stop_btn")
+        self._stop_btn.setFixedHeight(26)
         self._stop_btn.clicked.connect(self.stop_requested.emit)
-        top_row.addWidget(self._stop_btn)
-        layout.addLayout(top_row)
+        row1.addWidget(self._stop_btn)
 
-        # Bottom row: Halt / Resume
-        bottom_row = QHBoxLayout()
-        self._halt_btn = QPushButton("Halt")
+        self._halt_btn = QPushButton("⏸")
+        self._halt_btn.setToolTip("Halt measurement")
+        self._halt_btn.setFixedSize(26, 26)
         self._halt_btn.clicked.connect(self.halt_requested.emit)
-        bottom_row.addWidget(self._halt_btn)
+        row1.addWidget(self._halt_btn)
 
-        self._resume_btn = QPushButton("Resume")
+        self._resume_btn = QPushButton("▶")
+        self._resume_btn.setToolTip("Resume measurement")
+        self._resume_btn.setFixedSize(26, 26)
         self._resume_btn.clicked.connect(self.resume_requested.emit)
-        bottom_row.addWidget(self._resume_btn)
-        layout.addLayout(bottom_row)
+        row1.addWidget(self._resume_btn)
+        layout.addLayout(row1)
 
-        # Auto-save section
-        sep = QFrame()
-        sep.setFrameShape(QFrame.Shape.HLine)
-        sep.setFrameShadow(QFrame.Shadow.Sunken)
-        layout.addWidget(sep)
+        # Row 2: run name + auto-save on one line
+        row2 = QHBoxLayout()
+        row2.setSpacing(4)
+        row2.addWidget(QLabel("Name:"))
+        self._run_name_edit = QLineEdit()
+        self._run_name_edit.setFixedHeight(24)
+        self._run_name_edit.setPlaceholderText("Optional label…")
+        row2.addWidget(self._run_name_edit, 1)
 
-        self._auto_save_cb = QCheckBox("Auto-save CSV during measurement")
+        self._auto_save_cb = QCheckBox("Auto-save")
+        self._auto_save_cb.setToolTip("Auto-save CSV during measurement")
         self._auto_save_cb.toggled.connect(self._on_auto_save_toggled)
-        layout.addWidget(self._auto_save_cb)
+        row2.addWidget(self._auto_save_cb)
 
-        dir_row = QHBoxLayout()
-        self._dir_label = QLabel("Directory: (not set)")
-        self._dir_label.setStyleSheet("color: #666; font-size: 11px;")
-        dir_row.addWidget(self._dir_label, 1)
-
-        self._browse_btn = QPushButton("Browse...")
-        self._browse_btn.setMaximumWidth(80)
+        self._browse_btn = QPushButton("…")
+        self._browse_btn.setFixedSize(24, 24)
+        self._browse_btn.setToolTip("Choose auto-save directory")
         self._browse_btn.clicked.connect(self._on_browse_clicked)
-        dir_row.addWidget(self._browse_btn)
-        layout.addLayout(dir_row)
+        row2.addWidget(self._browse_btn)
+        layout.addLayout(row2)
+
+        self._dir_label = QLabel("")
+        self._dir_label.setStyleSheet("color: #aeaeb2; font-size: 10px;")
+        layout.addWidget(self._dir_label)
 
     # ---- Public state management -----------------------------------------
 
@@ -779,6 +943,16 @@ class MeasurementControlPanel(QGroupBox):
         self._halt_btn.setEnabled(False)
         self._resume_btn.setEnabled(False)
 
+    # ---- Run name API ----------------------------------------------------
+
+    def run_name(self) -> str:
+        """Return the current run name entered by the user.
+
+        Returns:
+            Stripped text from the run name field, or empty string.
+        """
+        return self._run_name_edit.text().strip()
+
     # ---- Auto-save API ---------------------------------------------------
 
     def is_auto_save_enabled(self) -> bool:
@@ -803,9 +977,8 @@ class MeasurementControlPanel(QGroupBox):
         self._auto_save_cb.blockSignals(False)
         if directory:
             self._auto_save_dir = directory
-            self._dir_label.setText(
-                f"Directory: {os.path.basename(directory)}"
-            )
+            self._dir_label.setText(os.path.basename(directory))
+            self._dir_label.setStyleSheet("font-size: 11px; color: #6e6e73;")
             self._dir_label.setToolTip(directory)
 
     # ---- Private slots ---------------------------------------------------
@@ -823,8 +996,7 @@ class MeasurementControlPanel(QGroupBox):
         )
         if path:
             self._auto_save_dir = path
-            self._dir_label.setText(
-                f"Directory: {os.path.basename(path)}"
-            )
+            self._dir_label.setText(os.path.basename(path))
+            self._dir_label.setStyleSheet("font-size: 11px; color: #6e6e73;")
             self._dir_label.setToolTip(path)
             self.auto_save_dir_changed.emit(path)

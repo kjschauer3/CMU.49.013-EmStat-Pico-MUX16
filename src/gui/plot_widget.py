@@ -1,15 +1,20 @@
-"""Live pyqtgraph plot widget with per-channel curves.
+"""Live pyqtgraph plot widget with per-run, per-channel curves.
 
-Provides a ``PlotWidget`` subclass that renders real-time
-electrochemical measurement data with technique-aware axis labels
-and a 16-color palette for distinguishing MUX channels.
+Each channel is assigned a fixed colour from a 16-colour palette so
+CH1 is always the same colour regardless of which run it belongs to.
+Multiple runs accumulate on the plot until ``clear_plot()`` is called.
 
-Typical usage from the main window::
+The plot has no built-in legend — the ``RunListPanel`` acts as the legend,
+with one row per channel curve showing the matching colour swatch.
 
-    plot = LivePlotWidget()
-    plot.set_technique("cv")
-    engine.data_point_ready.connect(plot.on_data_point)
-    engine.measurement_finished.connect(plot.on_measurement_finished)
+Key public API::
+
+    plot.start_run(run_id, run_name)          # activate a new run
+    plot.add_point(channel, x, y)             # stream data to active run
+    plot.set_curve_visible(run_id, ch, bool)  # show/hide one curve
+    plot.set_zoom_mode(box_zoom=True)         # rubber-band box zoom
+    plot.enable_auto_range()                  # fit all visible data
+    plot.clear_plot()                         # remove all curves
 """
 
 from __future__ import annotations
@@ -19,59 +24,50 @@ from typing import Optional
 
 import numpy as np
 import pyqtgraph as pg
-from PyQt6.QtCore import pyqtSlot
+from PyQt6.QtCore import Qt, pyqtSignal, pyqtSlot
 
 from src.data.models import DataPoint
 
 logger = logging.getLogger(__name__)
 
-# -----------------------------------------------------------------------
-# 16-color palette (visually distinct, suitable for dark background)
-# -----------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# 16-colour palette — one fixed colour per channel (CH1–CH16)
+# ---------------------------------------------------------------------------
 
 CHANNEL_COLORS: list[str] = [
-    "#1f77b4",  # CH1  - muted blue
-    "#ff7f0e",  # CH2  - orange
-    "#2ca02c",  # CH3  - green
-    "#d62728",  # CH4  - red
-    "#9467bd",  # CH5  - purple
-    "#8c564b",  # CH6  - brown
-    "#e377c2",  # CH7  - pink
-    "#7f7f7f",  # CH8  - grey
-    "#bcbd22",  # CH9  - olive
-    "#17becf",  # CH10 - cyan
-    "#aec7e8",  # CH11 - light blue
-    "#ffbb78",  # CH12 - light orange
-    "#98df8a",  # CH13 - light green
-    "#ff9896",  # CH14 - light red
-    "#c5b0d5",  # CH15 - light purple
-    "#c49c94",  # CH16 - light brown
+    "#1f77b4",  # CH1  — blue
+    "#ff7f0e",  # CH2  — orange
+    "#2ca02c",  # CH3  — green
+    "#d62728",  # CH4  — red
+    "#9467bd",  # CH5  — purple
+    "#8c564b",  # CH6  — brown
+    "#e377c2",  # CH7  — pink
+    "#7f7f7f",  # CH8  — grey
+    "#bcbd22",  # CH9  — olive
+    "#17becf",  # CH10 — cyan
+    "#aec7e8",  # CH11 — light blue
+    "#ffbb78",  # CH12 — light orange
+    "#98df8a",  # CH13 — light green
+    "#ff9896",  # CH14 — light red
+    "#c5b0d5",  # CH15 — light purple
+    "#c49c94",  # CH16 — light brown
 ]
 
-# -----------------------------------------------------------------------
-# 16-symbol palette for EIS per-channel markers
-# -----------------------------------------------------------------------
+# Kept for backward compatibility with bode_widget
+RUN_COLORS = CHANNEL_COLORS
 
+# Per-channel marker symbols for EIS scatter plots
 CHANNEL_SYMBOLS: list[str] = [
     "o", "s", "d", "t", "+", "x", "star", "p",
     "h", "t1", "t2", "t3", "o", "s", "d", "t",
 ]
 
-# -----------------------------------------------------------------------
-# EIS technique identifiers (single source of truth)
-# -----------------------------------------------------------------------
-
+# EIS technique identifiers
 EIS_TECHNIQUES: frozenset[str] = frozenset({"eis", "geis"})
 
-# -----------------------------------------------------------------------
 # Technique axis presets
-# -----------------------------------------------------------------------
-
-# Maps technique name to (x_label, y_label, x_unit, y_unit, x_var, y_var).
-# x_var and y_var are the variable names in DataPoint.variables to plot.
 _TECHNIQUE_AXES: dict[str, tuple[str, str, str, str, str, str]] = {
-    # Voltammetric: I vs E
-    "cv": ("Potential", "Current", "V", "A", "set_potential", "current"),
+    "cv":  ("Potential", "Current", "V", "A", "set_potential", "current"),
     "lsv": ("Potential", "Current", "V", "A", "set_potential", "current"),
     "dpv": ("Potential", "Current", "V", "A", "set_potential", "current"),
     "swv": ("Potential", "Current", "V", "A", "set_potential", "current"),
@@ -80,57 +76,47 @@ _TECHNIQUE_AXES: dict[str, tuple[str, str, str, str, str, str]] = {
     "fcv": ("Potential", "Current", "V", "A", "set_potential", "current"),
     "lsp": ("Potential", "Current", "V", "A", "set_potential", "current"),
     "pad": ("Potential", "Current", "V", "A", "set_potential", "current"),
-    # Amperometric: I vs t
-    "ca": ("Time", "Current", "s", "A", "time", "current"),
+    "ca":  ("Time", "Current", "s", "A", "time", "current"),
     "fca": ("Time", "Current", "s", "A", "time", "current"),
-    "ca_alt_mux": (
-        "Time", "Current", "s", "A", "time", "current",
-    ),
-    # Potentiometric: E vs t
-    "cp": (
-        "Time", "Potential", "s", "V", "time", "potential",
-    ),
-    "ocp": (
-        "Time", "Potential", "s", "V", "time", "potential",
-    ),
-    "cp_alt_mux": (
-        "Time", "Potential", "s", "V", "time", "potential",
-    ),
-    "ocp_alt_mux": (
-        "Time", "Potential", "s", "V", "time", "potential",
-    ),
-    # Impedance: -Z'' vs Z' (Nyquist)
-    "eis": (
-        "Z' (real)", "-Z'' (imag)", "\u03a9", "\u03a9",
-        "zreal", "zimag",
-    ),
-    "geis": (
-        "Z' (real)", "-Z'' (imag)", "\u03a9", "\u03a9",
-        "zreal", "zimag",
-    ),
+    "ca_alt_mux": ("Time", "Current", "s", "A", "time", "current"),
+    "msa": ("Time", "Current", "s", "A", "time", "current"),
+    "cp":  ("Time", "Potential", "s", "V", "time", "potential"),
+    "ocp": ("Time", "Potential", "s", "V", "time", "potential"),
+    "cp_alt_mux":  ("Time", "Potential", "s", "V", "time", "potential"),
+    "ocp_alt_mux": ("Time", "Potential", "s", "V", "time", "potential"),
+    "eis": ("Z\u2019 (real)", "-Z\u2033 (imag)", "\u03a9", "\u03a9",
+            "zreal", "zimag"),
+    "geis": ("Z\u2019 (real)", "-Z\u2033 (imag)", "\u03a9", "\u03a9",
+             "zreal", "zimag"),
 }
 
-# Default axis config for unknown techniques
 _DEFAULT_AXES = ("X", "Y", "", "", "", "")
+
+# Pen styles used to distinguish same-channel curves across runs
+_PEN_STYLES = [
+    Qt.PenStyle.SolidLine,
+    Qt.PenStyle.DashLine,
+    Qt.PenStyle.DotLine,
+    Qt.PenStyle.DashDotLine,
+    Qt.PenStyle.DashDotDotLine,
+]
 
 
 class LivePlotWidget(pg.PlotWidget):
-    """Real-time plot widget with per-channel curves.
+    """Real-time plot widget with per-run, per-channel curves.
 
-    Subclasses ``pyqtgraph.PlotWidget`` to provide:
+    Colours are fixed per channel (CH1 is always blue, CH2 always orange,
+    etc.).  When the same channel appears in multiple runs the pen style
+    cycles (solid → dash → dot …) so the curves remain distinguishable.
 
-    * A 16-color palette for per-channel curve identification
-    * Technique-aware axis labels (I vs E, I vs t, Nyquist, etc.)
-    * ``add_point()`` for streaming real-time data from the engine
-    * ``on_data_point()`` slot for direct signal connection
-    * Auto-range that defers to manual zoom/pan when the user
-      interacts with the plot
+    No legend is drawn on the plot — ``RunListPanel`` serves that role.
 
-    Attributes:
-        technique: Current technique identifier (lowercase).
-        x_var: Name of the DataPoint variable mapped to the X axis.
-        y_var: Name of the DataPoint variable mapped to the Y axis.
+    Signals:
+        curve_added(int, int, str): Emitted when a new curve is created.
+            Payload: ``(run_id, channel, color_hex)``.
     """
+
+    curve_added = pyqtSignal(int, int, str)  # run_id, channel, color
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent=parent, background="w")
@@ -139,21 +125,21 @@ class LivePlotWidget(pg.PlotWidget):
         self.x_var: str = ""
         self.y_var: str = ""
 
-        # Per-channel data buffers: channel (1-indexed) -> (xs, ys)
-        self._x_data: dict[int, list[float]] = {}
-        self._y_data: dict[int, list[float]] = {}
+        # (run_id, channel) → data buffers
+        self._x: dict[tuple[int, int], list[float]] = {}
+        self._y: dict[tuple[int, int], list[float]] = {}
+        self._curves: dict[tuple[int, int], pg.PlotDataItem] = {}
 
-        # Per-channel curve items
-        self._curves: dict[int, pg.PlotDataItem] = {}
+        # run_id → run_name (for curve labels)
+        self._run_names: dict[int, str] = {}
+        # channel → how many times this channel has appeared (for style cycling)
+        self._ch_run_count: dict[int, int] = {}
 
-        # Auto-range management
+        self._current_run_id: int = -1
         self._auto_range_enabled: bool = True
         self._user_interacted: bool = False
 
-        # Configure plot appearance
         self._setup_plot()
-
-        # Detect user zoom/pan to disable auto-range
         self.getPlotItem().getViewBox().sigRangeChangedManually.connect(
             self._on_manual_range_change
         )
@@ -161,180 +147,154 @@ class LivePlotWidget(pg.PlotWidget):
     # ---- Setup -----------------------------------------------------------
 
     def _setup_plot(self) -> None:
-        """Configure initial plot appearance."""
-        plot_item = self.getPlotItem()
-        plot_item.showGrid(x=True, y=True, alpha=0.3)
-        plot_item.setLabel("bottom", "X")
-        plot_item.setLabel("left", "Y")
+        pi = self.getPlotItem()
+        pi.showGrid(x=True, y=True, alpha=0.3)
+        pi.setLabel("bottom", "X")
+        pi.setLabel("left", "Y")
+        # No legend — RunListPanel is the legend
 
-        # Add a legend for channel identification
-        self._legend = plot_item.addLegend(
-            offset=(10, 10), labelTextSize="9pt"
-        )
-
-    # ---- Properties --------------------------------------------------------
+    # ---- Properties -------------------------------------------------------
 
     @property
     def _is_eis(self) -> bool:
-        """Return True if the current technique is EIS or GEIS."""
         return self.technique in EIS_TECHNIQUES
 
-    # ---- Public API ------------------------------------------------------
+    # ---- Public API — technique -------------------------------------------
 
     def set_technique(self, technique: str) -> None:
-        """Configure axis labels and variable mappings for a technique.
-
-        Updates the X/Y axis labels and records which ``DataPoint``
-        variable names to extract for plotting.
-
-        Args:
-            technique: Lowercase technique identifier (e.g., 'cv',
-                'eis', 'ca').
-        """
         self.technique = technique.lower()
         axes = _TECHNIQUE_AXES.get(self.technique, _DEFAULT_AXES)
         x_label, y_label, x_unit, y_unit, self.x_var, self.y_var = axes
-
-        plot_item = self.getPlotItem()
-        plot_item.setLabel(
-            "bottom", x_label, units=x_unit if x_unit else None
-        )
-        plot_item.setLabel(
-            "left", y_label, units=y_unit if y_unit else None
-        )
-        logger.debug(
-            "Plot configured for %s: %s vs %s",
-            technique,
-            x_label,
-            y_label,
-        )
+        pi = self.getPlotItem()
+        pi.setLabel("bottom", x_label, units=x_unit or None)
+        pi.setLabel("left",   y_label, units=y_unit or None)
 
     def set_axes(self, x_label: str, y_label: str) -> None:
-        """Manually set axis labels.
+        pi = self.getPlotItem()
+        pi.setLabel("bottom", x_label)
+        pi.setLabel("left", y_label)
+
+    # ---- Public API — run management --------------------------------------
+
+    def start_run(self, run_id: int, run_name: str) -> None:
+        """Activate a new run so incoming data is routed to it.
 
         Args:
-            x_label: Label for the X (bottom) axis.
-            y_label: Label for the Y (left) axis.
+            run_id: Unique identifier for this run.
+            run_name: Display name (used in curve tool-tips).
         """
-        plot_item = self.getPlotItem()
-        plot_item.setLabel("bottom", x_label)
-        plot_item.setLabel("left", y_label)
+        self._current_run_id = run_id
+        self._run_names[run_id] = run_name
+
+    def update_run_name(self, run_id: int, run_name: str) -> None:
+        """Update the stored run name (no legend to refresh).
+
+        Args:
+            run_id: Run whose name changed.
+            run_name: New name.
+        """
+        self._run_names[run_id] = run_name
+
+    def set_curve_visible(
+        self, run_id: int, channel: int, visible: bool
+    ) -> None:
+        """Show or hide a single channel curve.
+
+        Args:
+            run_id: Run the curve belongs to.
+            channel: 1-indexed channel number.
+            visible: ``True`` to show, ``False`` to hide.
+        """
+        curve = self._curves.get((run_id, channel))
+        if curve is not None:
+            curve.setVisible(visible)
+
+    # ---- Public API — data ------------------------------------------------
 
     def add_point(self, channel: int, x: float, y: float) -> None:
-        """Append a data point to the specified channel's curve.
-
-        Creates the curve on first use for the channel. Updates the
-        plot in place for efficient real-time rendering.
+        """Append a data point to the active run's channel curve.
 
         Args:
-            channel: 1-indexed MUX channel number (1-16).
+            channel: 1-indexed MUX channel number.
             x: X-axis value.
             y: Y-axis value.
         """
-        # Initialise channel data and curve if needed
-        if channel not in self._curves:
-            self._init_channel(channel)
-
-        self._x_data[channel].append(x)
-        self._y_data[channel].append(y)
-
-        # Update the curve data
-        curve = self._curves[channel]
-        curve.setData(
-            np.array(self._x_data[channel]),
-            np.array(self._y_data[channel]),
+        run_id = self._current_run_id
+        if run_id < 0:
+            return
+        key = (run_id, channel)
+        if key not in self._curves:
+            self._init_channel(run_id, channel)
+        self._x[key].append(x)
+        self._y[key].append(y)
+        self._curves[key].setData(
+            np.array(self._x[key]),
+            np.array(self._y[key]),
         )
-
-        # Auto-range if user hasn't manually zoomed/panned
         if self._auto_range_enabled and not self._user_interacted:
             self.getPlotItem().enableAutoRange()
 
     def clear_plot(self) -> None:
-        """Clear all curves and data, resetting for a new measurement.
-
-        Removes all channel curves from the plot, clears data buffers,
-        and resets auto-range behaviour.
-        """
+        """Remove all curves and reset state."""
         for curve in self._curves.values():
             self.removeItem(curve)
         self._curves.clear()
-        self._x_data.clear()
-        self._y_data.clear()
+        self._x.clear()
+        self._y.clear()
+        self._run_names.clear()
+        self._ch_run_count.clear()
+        self._current_run_id = -1
         self._user_interacted = False
         self._auto_range_enabled = True
 
-        # Clear and re-add legend
-        if self._legend is not None:
-            self._legend.clear()
-
-        logger.debug("Plot cleared.")
-
     def reset(self) -> None:
-        """Full reset: clear data and reset technique/axes.
-
-        Clears all data and resets axis labels to defaults.
-        """
         self.clear_plot()
         self.technique = ""
         self.x_var = ""
         self.y_var = ""
-        plot_item = self.getPlotItem()
-        plot_item.setLabel("bottom", "X")
-        plot_item.setLabel("left", "Y")
+        pi = self.getPlotItem()
+        pi.setLabel("bottom", "X")
+        pi.setLabel("left", "Y")
+
+    # ---- Public API — view ------------------------------------------------
 
     def enable_auto_range(self) -> None:
-        """Re-enable auto-range after manual zoom/pan."""
         self._user_interacted = False
         self._auto_range_enabled = True
         self.getPlotItem().enableAutoRange()
 
-    # ---- Slots for engine signals ----------------------------------------
+    def set_zoom_mode(self, box_zoom: bool) -> None:
+        vb = self.getPlotItem().getViewBox()
+        vb.setMouseMode(
+            pg.ViewBox.RectMode if box_zoom else pg.ViewBox.PanMode
+        )
+
+    # ---- Slots ------------------------------------------------------------
 
     @pyqtSlot(object)
     def on_data_point(self, data_point: DataPoint) -> None:
-        """Handle a ``data_point_ready`` signal from the engine.
-
-        Extracts the X and Y values from the ``DataPoint`` based on
-        the current technique's variable mapping and calls
-        ``add_point()``.
-
-        Args:
-            data_point: The decoded data point from the engine.
-        """
-        channel = data_point.channel
-
-        # Extract x and y values from the data point
         x = self._extract_x(data_point)
         y = self._extract_y(data_point)
-
         if x is not None and y is not None:
-            self.add_point(channel, x, y)
+            self.add_point(data_point.channel, x, y)
 
     @pyqtSlot()
     def on_measurement_finished(self) -> None:
-        """Handle measurement completion.
-
-        Re-enables auto-range so the full dataset is visible.
-        """
         self.enable_auto_range()
-        logger.debug("Measurement finished — auto-range restored.")
 
-    # ---- Internal --------------------------------------------------------
+    # ---- Internal ---------------------------------------------------------
 
-    def _init_channel(self, channel: int) -> None:
-        """Create a curve and data buffers for a new channel.
+    def _init_channel(self, run_id: int, channel: int) -> None:
+        """Create a curve for this (run, channel) pair and emit curve_added."""
+        color = CHANNEL_COLORS[(channel - 1) % len(CHANNEL_COLORS)]
+        # Cycle pen style if this channel has been seen in a previous run
+        style_idx = self._ch_run_count.get(channel, 0)
+        style = _PEN_STYLES[style_idx % len(_PEN_STYLES)]
+        self._ch_run_count[channel] = style_idx + 1
 
-        Args:
-            channel: 1-indexed channel number.
-        """
-        color_idx = (channel - 1) % len(CHANNEL_COLORS)
-        color = CHANNEL_COLORS[color_idx]
-        pen = pg.mkPen(color=color, width=2)
+        pen = pg.mkPen(color=color, width=2, style=style)
+        plot_kwargs: dict = {"pen": pen}
 
-        plot_kwargs: dict = {
-            "pen": pen,
-            "name": f"CH{channel}",
-        }
         if self._is_eis:
             sym_idx = (channel - 1) % len(CHANNEL_SYMBOLS)
             plot_kwargs["symbol"] = CHANNEL_SYMBOLS[sym_idx]
@@ -342,62 +302,34 @@ class LivePlotWidget(pg.PlotWidget):
             plot_kwargs["symbolBrush"] = pg.mkBrush(color)
             plot_kwargs["symbolPen"] = pg.mkPen(color)
 
+        key = (run_id, channel)
         curve = self.plot([], [], **plot_kwargs)
-        self._curves[channel] = curve
-        self._x_data[channel] = []
-        self._y_data[channel] = []
+        self._curves[key] = curve
+        self._x[key] = []
+        self._y[key] = []
+
+        # Notify RunListPanel so it can add a row
+        self.curve_added.emit(run_id, channel, color)
         logger.debug(
-            "Initialised curve for CH%d (color: %s)",
-            channel,
-            color,
+            "Curve created run=%d ch=%d color=%s style=%s",
+            run_id, channel, color, style,
         )
 
     def _extract_x(self, dp: DataPoint) -> Optional[float]:
-        """Extract the X-axis value from a data point.
-
-        For time-based techniques, uses the data point timestamp.
-        For potential-based, uses set_potential. For EIS, uses
-        the impedance real component.
-
-        Args:
-            dp: The data point to extract from.
-
-        Returns:
-            The X value, or ``None`` if unavailable.
-        """
         if self.x_var == "time":
-            # Prefer the variable dict value, fall back to timestamp
             val = dp.variables.get("time")
-            if val is not None:
-                return val
-            return dp.timestamp
+            return val if val is not None else dp.timestamp
         if self.x_var:
             return dp.variables.get(self.x_var)
-        # Fallback: use timestamp
         return dp.timestamp
 
     def _extract_y(self, dp: DataPoint) -> Optional[float]:
-        """Extract the Y-axis value from a data point.
-
-        For EIS/GEIS Nyquist plots, the imaginary impedance is
-        negated to follow the standard -Z'' convention.
-
-        Args:
-            dp: The data point to extract from.
-
-        Returns:
-            The Y value, or ``None`` if unavailable.
-        """
-        if self.y_var:
-            val = dp.variables.get(self.y_var)
-            if val is None:
-                return None
-            # Negate Z'' for standard Nyquist convention (-Z'' vs Z')
-            if self.y_var == "zimag":
-                return -val
-            return val
-        return None
+        if not self.y_var:
+            return None
+        val = dp.variables.get(self.y_var)
+        if val is None:
+            return None
+        return -val if self.y_var == "zimag" else val
 
     def _on_manual_range_change(self) -> None:
-        """Disable auto-range when the user manually zooms or pans."""
         self._user_interacted = True
