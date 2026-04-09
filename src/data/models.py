@@ -55,6 +55,7 @@ class TechniqueConfig:
     channels: list[int]
     auto_save: Optional[AutoSaveConfig] = None
     continuous: bool = False
+    run_name: str = ""
 
     def __post_init__(self) -> None:
         """Normalise technique name to lowercase."""
@@ -116,6 +117,7 @@ class MeasurementResult:
     device_info: dict[str, str] = field(default_factory=dict)
     params: dict[str, Any] = field(default_factory=dict)
     channels: list[int] = field(default_factory=list)
+    run_name: str = ""
 
     def add_point(self, point: DataPoint) -> None:
         """Append a data point to the result.

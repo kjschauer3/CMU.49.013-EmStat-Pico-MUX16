@@ -100,15 +100,20 @@ class PicoConnection:
                 dsrdtr=False,
                 write_timeout=2,
             )
-            # Increase receive buffer to prevent data loss on long
-            # multi-scan sequences (Windows default is only 4096).
-            self._serial.set_buffer_size(rx_size=65536, tx_size=4096)
             logger.info("Opened serial port %s at %d baud.", self.port, BAUDRATE)
         except serial.SerialException as exc:
             self._serial = None
             raise PicoConnectionError(
                 f"Failed to open port {self.port}: {exc}"
             ) from exc
+
+        # Increase receive buffer size to prevent data loss on long
+        # multi-scan sequences.  set_buffer_size() is Windows-only;
+        # silently skip on macOS/Linux where the OS manages buffers.
+        try:
+            self._serial.set_buffer_size(rx_size=65536, tx_size=4096)
+        except (AttributeError, serial.SerialException):
+            pass
 
         # Flush any stale data left in the serial buffer (e.g. from a
         # previous aborted measurement) before querying device identity.

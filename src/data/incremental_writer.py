@@ -1,9 +1,11 @@
 """Incremental CSV writer for auto-saving during measurement.
 
-Writes CSV data per channel incrementally at each MUX loop boundary,
-ensuring data is preserved even if the application crashes or the
-user aborts mid-experiment.  File format is identical to
-:class:`CSVExporter` output for downstream compatibility.
+Writes all channel data into a single ``results.csv`` file incrementally
+at each MUX loop boundary, ensuring data is preserved even if the
+application crashes or the user aborts mid-experiment.  Every row
+includes ``run_name`` and ``channel`` columns so the file is fully
+self-describing.  File format is compatible with the combined output of
+:class:`CSVExporter`.
 """
 
 from __future__ import annotations
@@ -23,12 +25,13 @@ logger = logging.getLogger(__name__)
 
 
 class IncrementalCSVWriter:
-    """Writes CSV data incrementally during a measurement run.
+    """Writes CSV data incrementally into a single file during measurement.
 
     Lifecycle::
 
         writer = IncrementalCSVWriter()
-        writer.start(technique, params, device_info, channels, output_dir)
+        writer.start(technique, params, device_info, channels, output_dir,
+                     run_name="My run")
         # ... at each MUX loop boundary:
         writer.flush_points(new_points)
         # ... on completion or abort:
@@ -41,15 +44,17 @@ class IncrementalCSVWriter:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._handles: dict[int, io.TextIOWrapper] = {}
-        self._writers: dict[int, csv.writer] = {}
-        self._columns: dict[int, list[str]] = {}
-        self._header_written: set[int] = set()
+        self._handle: Optional[io.TextIOWrapper] = None
+        self._writer: Optional[csv.writer] = None
+        self._columns: list[str] = []
+        self._header_written: bool = False
         self._output_dir: str = ""
+        self._filepath: str = ""
         self._technique: str = ""
         self._params: dict[str, Any] = {}
         self._device_info: dict[str, str] = {}
         self._start_time: Optional[datetime] = None
+        self._run_name: str = ""
         self._started = False
 
     def start(
@@ -59,6 +64,7 @@ class IncrementalCSVWriter:
         device_info: dict[str, str],
         channels: list[int],
         output_dir: str,
+        run_name: str = "",
     ) -> str:
         """Initialise the writer and create output directory.
 
@@ -69,6 +75,7 @@ class IncrementalCSVWriter:
             channels: List of channels that will produce data.
             output_dir: Base directory; a timestamped subdirectory
                 is created automatically.
+            run_name: Optional label for this run (appears in every row).
 
         Returns:
             Absolute path to the created output directory.
@@ -77,12 +84,14 @@ class IncrementalCSVWriter:
         self._params = params
         self._device_info = device_info
         self._start_time = datetime.now()
+        self._run_name = run_name
 
         timestamp = self._start_time.strftime("%Y%m%d_%H%M%S")
         dirname = f"{timestamp}_{technique}_autosave"
         self._output_dir = os.path.join(output_dir, dirname)
         os.makedirs(self._output_dir, exist_ok=True)
 
+        self._filepath = os.path.join(self._output_dir, "results.csv")
         self._started = True
         logger.info(
             "Incremental writer started: %s", self._output_dir
@@ -90,11 +99,10 @@ class IncrementalCSVWriter:
         return os.path.abspath(self._output_dir)
 
     def flush_points(self, points: list[DataPoint]) -> int:
-        """Append new data points to per-channel CSV files.
+        """Append new data points to the results CSV file.
 
-        Each point is routed to the appropriate channel file.
-        Headers are written on first write per channel.  Files are
-        flushed and synced to disk for crash safety.
+        Headers are written on first call.  The file is flushed and
+        synced to disk for crash safety after each batch.
 
         Args:
             points: New data points since the last flush.
@@ -106,121 +114,102 @@ class IncrementalCSVWriter:
             return 0
 
         with self._lock:
-            written = 0
-            # Group points by channel
-            by_channel: dict[int, list[DataPoint]] = {}
+            if not self._header_written:
+                self._write_header(points)
+
             for dp in points:
-                by_channel.setdefault(dp.channel, []).append(dp)
+                row: list[Any] = [
+                    self._run_name, dp.channel, dp.timestamp
+                ]
+                for col in self._columns:
+                    row.append(dp.variables.get(col, ""))
+                self._writer.writerow(row)  # type: ignore[union-attr]
 
-            for ch, ch_points in by_channel.items():
-                self._ensure_channel_file(ch, ch_points)
-                writer = self._writers[ch]
-                columns = self._columns[ch]
+            assert self._handle is not None
+            self._handle.flush()
+            os.fsync(self._handle.fileno())
 
-                for dp in ch_points:
-                    row: list[Any] = [dp.timestamp]
-                    for col in columns:
-                        row.append(dp.variables.get(col, ""))
-                    writer.writerow(row)
-                    written += 1
-
-                # Flush to OS and sync to disk
-                handle = self._handles[ch]
-                handle.flush()
-                os.fsync(handle.fileno())
-
-            return written
+        return len(points)
 
     def finish(self) -> list[str]:
-        """Close all file handles and return written file paths.
+        """Close the file handle and return the written file path.
 
         Safe to call multiple times; subsequent calls return an
         empty list.
 
         Returns:
-            List of absolute file paths written.
+            List containing the absolute path of the results file,
+            or an empty list if nothing was written.
         """
         with self._lock:
             if not self._started:
                 return []
 
             paths: list[str] = []
-            for ch in sorted(self._handles.keys()):
-                handle = self._handles[ch]
+            if self._handle is not None:
                 try:
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                    paths.append(
-                        os.path.abspath(handle.name)
-                    )
-                    handle.close()
+                    self._handle.flush()
+                    os.fsync(self._handle.fileno())
+                    paths.append(os.path.abspath(self._handle.name))
+                    self._handle.close()
                 except OSError:
-                    logger.warning(
-                        "Error closing file for channel %d", ch
-                    )
+                    logger.warning("Error closing incremental CSV file")
 
-            self._handles.clear()
-            self._writers.clear()
-            self._columns.clear()
-            self._header_written.clear()
+            self._handle = None
+            self._writer = None
+            self._columns = []
+            self._header_written = False
             self._started = False
 
             logger.info(
-                "Incremental writer finished: %d files",
-                len(paths),
+                "Incremental writer finished: %d file(s)", len(paths)
             )
             return paths
 
     # -- Internal -----------------------------------------------------------
 
-    def _ensure_channel_file(
-        self, channel: int, points: list[DataPoint]
-    ) -> None:
-        """Open file and write header for a channel if not yet done."""
-        if channel in self._header_written:
-            return
+    def _write_header(self, points: list[DataPoint]) -> None:
+        """Open the file and write the metadata + column header row.
 
-        # Determine columns from the first batch of points
+        Determines column order from the first batch of data points.
+
+        Args:
+            points: First batch of data points (used to derive columns).
+        """
         all_vars: set[str] = set()
         for dp in points:
             all_vars.update(dp.variables.keys())
-        columns = _ordered_columns(self._technique, all_vars)
-        self._columns[channel] = columns
+        self._columns = _ordered_columns(self._technique, all_vars)
 
-        filepath = os.path.join(
-            self._output_dir, f"ch{channel:02d}.csv"
+        self._handle = open(  # noqa: SIM115
+            self._filepath, "w", newline="", encoding="utf-8"
         )
-        handle = open(  # noqa: SIM115
-            filepath, "w", newline="", encoding="utf-8"
-        )
-        self._handles[channel] = handle
-        self._writers[channel] = csv.writer(handle)
+        self._writer = csv.writer(self._handle)
 
         # Metadata header (matches CSVExporter format)
-        handle.write(f"# Technique: {self._technique}\n")
-        handle.write(f"# Channel: {channel}\n")
+        self._handle.write(f"# Technique: {self._technique}\n")
         if self._start_time is not None:
-            handle.write(
+            self._handle.write(
                 f"# Timestamp: {self._start_time.isoformat()}\n"
             )
         serial = self._device_info.get("serial", "")
         firmware = self._device_info.get("firmware", "")
         if serial:
-            handle.write(f"# Device Serial: {serial}\n")
+            self._handle.write(f"# Device Serial: {serial}\n")
         if firmware:
-            handle.write(f"# Firmware Version: {firmware}\n")
+            self._handle.write(f"# Firmware Version: {firmware}\n")
         if self._params:
             params_str = ", ".join(
                 f"{k}={v}" for k, v in self._params.items()
             )
-            handle.write(f"# Parameters: {params_str}\n")
-        handle.write("#\n")
+            self._handle.write(f"# Parameters: {params_str}\n")
+        self._handle.write("#\n")
 
         # Column header row
-        self._writers[channel].writerow(
-            ["timestamp"] + columns
+        self._writer.writerow(
+            ["run_name", "channel", "timestamp"] + self._columns
         )
-        self._header_written.add(channel)
+        self._header_written = True
 
     @property
     def output_dir(self) -> str:

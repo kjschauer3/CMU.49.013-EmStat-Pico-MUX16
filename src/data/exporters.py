@@ -104,17 +104,17 @@ def _ordered_columns(
 
 
 class CSVExporter:
-    """Exports measurement results to per-channel CSV files.
+    """Exports measurement results to a single combined CSV file.
 
-    Each CSV file contains a metadata header block (comment lines
-    prefixed with ``#``) followed by a standard header row and data
-    rows.  Column order is technique-aware so the most relevant
-    variables appear first.
+    All channels and all runs (for sequences) are written into one
+    ``results.csv`` file with ``run_name`` and ``channel`` columns so
+    every row is fully self-describing.
 
     Example usage::
 
         exporter = CSVExporter()
         paths = exporter.export_csv(result, "exports/20260315_120000_cv")
+        paths = exporter.export_combined(results, "exports/20260315_120000_seq")
     """
 
     def export_csv(
@@ -122,37 +122,43 @@ class CSVExporter:
         result: MeasurementResult,
         output_dir: str,
     ) -> list[str]:
-        """Write per-channel CSV files for a measurement result.
+        """Write a single combined CSV for one measurement result.
 
-        Creates *output_dir* if it does not exist.  One file is written
-        per channel that contains data points, named ``ch01.csv``,
-        ``ch02.csv``, etc.
+        Creates *output_dir* if it does not exist.  A single
+        ``results.csv`` is written containing all channels, with
+        ``run_name`` and ``channel`` columns on every row.
 
         Args:
             result: The measurement result to export.
-            output_dir: Directory to write CSV files into.
+            output_dir: Directory to write the CSV file into.
 
         Returns:
-            List of absolute file paths written.
+            List containing the absolute path of the written file.
+        """
+        return self.export_combined([result], output_dir)
+
+    def export_combined(
+        self,
+        results: list[MeasurementResult],
+        output_dir: str,
+    ) -> list[str]:
+        """Write a single combined CSV for multiple measurement results.
+
+        All results (e.g. sequence steps) are written into one file so
+        downstream analysis can compare runs without merging files.
+
+        Args:
+            results: List of measurement results to combine.
+            output_dir: Directory to write the CSV file into.
+
+        Returns:
+            List containing the absolute path of the written file.
         """
         os.makedirs(output_dir, exist_ok=True)
-        written: list[str] = []
-
-        for ch in result.measured_channels:
-            ch_data = result.channel_data(ch)
-            if not ch_data.data_points:
-                continue
-
-            filepath = os.path.join(output_dir, f"ch{ch:02d}.csv")
-            self._write_channel_csv(
-                filepath, ch_data, result
-            )
-            written.append(os.path.abspath(filepath))
-            logger.info(
-                "Wrote CSV for channel %d: %s", ch, filepath
-            )
-
-        return written
+        filepath = os.path.join(output_dir, "results.csv")
+        self._write_combined_csv(results, filepath)
+        logger.info("Wrote combined CSV: %s", filepath)
+        return [os.path.abspath(filepath)]
 
     # Alias used by main_window._write_csv_files
     def export(
@@ -174,74 +180,77 @@ class CSVExporter:
     # -- Internal -----------------------------------------------------------
 
     @staticmethod
-    def _write_channel_csv(
+    def _write_combined_csv(
+        results: list[MeasurementResult],
         filepath: str,
-        ch_data: ChannelData,
-        result: MeasurementResult,
     ) -> None:
-        """Write a single channel's data to a CSV file.
+        """Write all results into a single CSV file.
+
+        Columns: ``run_name``, ``channel``, ``timestamp``, then all
+        variable columns ordered by technique preference.
 
         Args:
+            results: Results to write (one or more).
             filepath: Destination file path.
-            ch_data: Filtered channel data.
-            result: Full measurement result (for metadata).
         """
-        # Collect all variable names across data points
-        all_vars: set[str] = set()
-        for dp in ch_data.data_points:
-            all_vars.update(dp.variables.keys())
+        if not results:
+            return
 
-        # For EIS: compute impedance magnitude and phase from
-        # zreal and zimag if not already present
+        # Collect all variable names across all results and channels
+        all_vars: set[str] = set()
+        for result in results:
+            for dp in result.data_points:
+                all_vars.update(dp.variables.keys())
+
+        # Compute derived EIS columns if raw components are present
         is_eis = "zreal" in all_vars and "zimag" in all_vars
         if is_eis:
             all_vars.add("impedance")
             all_vars.add("phase")
 
-        columns = _ordered_columns(ch_data.technique, all_vars)
+        technique = results[0].technique if results else ""
+        columns = _ordered_columns(technique, all_vars)
 
         with open(filepath, "w", newline="", encoding="utf-8") as f:
-            # Metadata header
-            f.write(f"# Technique: {result.technique}\n")
-            f.write(f"# Channel: {ch_data.channel}\n")
-            if result.start_time is not None:
+            # Metadata header from the first result
+            first = results[0]
+            f.write(f"# Technique: {first.technique}\n")
+            if first.start_time is not None:
                 f.write(
-                    f"# Timestamp: "
-                    f"{result.start_time.isoformat()}\n"
+                    f"# Timestamp: {first.start_time.isoformat()}\n"
                 )
-            serial = result.device_info.get("serial", "")
-            firmware = result.device_info.get("firmware", "")
+            serial = first.device_info.get("serial", "")
+            firmware = first.device_info.get("firmware", "")
             if serial:
                 f.write(f"# Device Serial: {serial}\n")
             if firmware:
                 f.write(f"# Firmware Version: {firmware}\n")
-            if result.params:
-                params_str = ", ".join(
-                    f"{k}={v}" for k, v in result.params.items()
-                )
-                f.write(f"# Parameters: {params_str}\n")
             f.write("#\n")
 
-            # Data rows
             writer = csv.writer(f)
-            writer.writerow(["timestamp"] + columns)
-            for dp in ch_data.data_points:
-                # Compute derived EIS values
-                vars_with_derived = dict(dp.variables)
-                if is_eis:
-                    zr = dp.variables.get("zreal", 0.0)
-                    zi = dp.variables.get("zimag", 0.0)
-                    vars_with_derived["impedance"] = math.sqrt(
-                        zr * zr + zi * zi
-                    )
-                    vars_with_derived["phase"] = math.degrees(
-                        math.atan2(zi, zr)
-                    )
+            writer.writerow(
+                ["run_name", "channel", "timestamp"] + columns
+            )
 
-                row: list[Any] = [dp.timestamp]
-                for col in columns:
-                    row.append(vars_with_derived.get(col, ""))
-                writer.writerow(row)
+            for result in results:
+                run_name = result.run_name
+                for dp in result.data_points:
+                    vars_with_derived = dict(dp.variables)
+                    if is_eis:
+                        zr = dp.variables.get("zreal", 0.0)
+                        zi = dp.variables.get("zimag", 0.0)
+                        vars_with_derived["impedance"] = math.sqrt(
+                            zr * zr + zi * zi
+                        )
+                        vars_with_derived["phase"] = math.degrees(
+                            math.atan2(zi, zr)
+                        )
+                    row: list[Any] = [
+                        run_name, dp.channel, dp.timestamp
+                    ]
+                    for col in columns:
+                        row.append(vars_with_derived.get(col, ""))
+                    writer.writerow(row)
 
 
 # ---------------------------------------------------------------------------

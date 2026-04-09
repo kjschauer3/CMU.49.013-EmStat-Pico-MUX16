@@ -304,11 +304,14 @@ class PacketParser:
 
         name = self.parse_var_type(var_type)
 
-        # PalmSens sends "     nan" for NaN/overload conditions
-        if hex_str.strip() == "nan":
-            value = float("nan")
-        else:
-            value = self.decode_value(hex_str, prefix)
+        # PalmSens sends "     nan" or "     na" for NaN/invalid values
+        stripped = hex_str.strip()
+        if stripped in ("nan", "na") or not stripped:
+            logger.debug(
+                "NaN/invalid value for %s (%r) — skipping", name, hex_str
+            )
+            return None
+        value = self.decode_value(hex_str, prefix)
 
         # Parse optional metadata fields
         status = None
