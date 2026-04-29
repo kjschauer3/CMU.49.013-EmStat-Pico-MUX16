@@ -227,10 +227,7 @@ class LivePlotWidget(pg.PlotWidget):
             self._init_channel(run_id, channel)
         self._x[key].append(x)
         self._y[key].append(y)
-        self._curves[key].setData(
-            np.array(self._x[key]),
-            np.array(self._y[key]),
-        )
+        self._curves[key].setData(np.array(self._x[key]), np.array(self._y[key]))
         if self._auto_range_enabled and not self._user_interacted:
             self.getPlotItem().enableAutoRange()
 

@@ -129,16 +129,16 @@ _DEFAULTS: dict[str, dict[str, Any]] = {
         "e_pulse": 0.05,
         "t_pulse": 0.05,
         "scan_rate": 0.05,
-        "cr": "100u",
+        "cr": "4u",
     },
     "swv": {
-        "t_eq": 0.0,
+        "t_eq": 2.0,
         "e_begin": -0.5,
         "e_end": 0.5,
         "e_step": 0.005,
         "amplitude": 0.025,
         "frequency": 25.0,
-        "cr": "100u",
+        "cr": "4u",
     },
     "npv": {
         "t_eq": 0.0,
@@ -316,25 +316,52 @@ def _cr_index(cr: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _preamble(params: dict[str, Any]) -> list[str]:
+def _preamble(
+    params: dict[str, Any],
+    bandwidth: int | None = None,
+    mode: int = 2,
+    e_range: tuple[float, float] | None = None,
+    fixed_range: bool = False,
+) -> list[str]:
     """Build the standard script preamble.
 
     Configures both potentiostat channels (chan 1 off, chan 0 in
-    potentiostatic mode), sets current range, then turns cell on.
-    The dual-channel setup is required for MUX16 operation.
+    potentiostatic mode), sets current range. cell_on is intentionally
+    omitted — generate() emits it after GPIO channel selection and set_e
+    so the potentiostat activates only against a connected electrode at
+    the correct starting potential. Turning the cell on before any
+    electrode is selected causes the instrument to latch on
+    cable/parasitic impedance and produces a large charging transient.
+
+    bandwidth: set_max_bandwidth value (Hz). Required for high-frequency
+        pulse techniques — PSTrace uses ~12× the SWV frequency. Mode 2
+        is capped at ~200 Hz; mode 3 supports the full range.
+    mode: pgstat mode for chan 0. 2 = standard potentiostatic (CA, MSA),
+        3 = high-speed potentiostatic (SWV, DPV, CV). PSTrace uses mode 3
+        for all voltammetric techniques.
+    e_range: optional (e_min, e_max) for set_range_minmax da, which
+        optimises DAC resolution to the actual potential window used.
+    fixed_range: when True, omit set_autoranging. PSTrace manual (§3.5.2)
+        warns that autoranging causes spikes during fast/pulsed techniques.
+        Must be True for SWV, DPV, ACV, NPV.
     """
     lines: list[str] = []
     lines.append("e")
     cr = params.get("cr", "100u")
-    cr_idx = _cr_index(cr)
     lines.append("var p")
     lines.append("var c")
     lines.append("set_pgstat_chan 1")
     lines.append("set_pgstat_mode 0")
     lines.append("set_pgstat_chan 0")
-    lines.append("set_pgstat_mode 2")
-    lines.append(f"set_autoranging 100n {cr}")
-    lines.append("cell_on")
+    lines.append(f"set_pgstat_mode {mode}")
+    if bandwidth is not None:
+        lines.append(f"set_max_bandwidth {bandwidth}")
+    if e_range is not None:
+        e_min, e_max = e_range
+        lines.append(f"set_range_minmax da {_format_si(e_min)} {_format_si(e_max)}")
+    lines.append(f"set_range ba {cr}")
+    if not fixed_range:
+        lines.append(f"set_autoranging ba 100n {cr}")
     return lines
 
 
@@ -906,9 +933,49 @@ def generate(
     merged = dict(_DEFAULTS.get(technique, {}))
     merged.update(params)
 
+    # PSTrace uses mode 3 (high-speed potentiostatic) for all voltammetric
+    # techniques. Mode 2 is capped at ~200 Hz bandwidth which is insufficient
+    # for high-frequency SWV/DPV. CA/MSA/CA_alt_mux keep mode 2 (DC, slow).
+    _VOLTAMMETRIC = {"swv", "dpv", "cv", "lsv", "acv", "npv", "lsp", "fcv", "fca", "pad"}
+    _pgstat_mode = 3 if technique in _VOLTAMMETRIC else 2
+
+    # set_max_bandwidth: firmware low-pass filter, PSTrace ~12× SWV frequency.
+    # Required to suppress ADC noise at high pulse frequencies.
+    _bandwidth: int | None = None
+    if technique == "swv":
+        freq = float(merged.get("frequency", 25.0))
+        _bandwidth = max(200, int(freq * 12))
+    elif technique in ("dpv", "acv", "npv"):
+        _bandwidth = 1200
+
+    # Pulse techniques: disable autoranging. The firmware switches current ranges
+    # mid-sweep when autoranging is enabled, causing current spikes/jumps that
+    # appear as noise. PSTrace manual §3.5.2 explicitly recommends a fixed range
+    # for fast/pulsed measurements. Use a single fixed range for these techniques.
+    _PULSE_TECHNIQUES = {"swv", "dpv", "acv", "npv"}
+    _fixed_range = technique in _PULSE_TECHNIQUES
+
+    # set_range_minmax da: narrows the DAC range to the actual potential window
+    # for better resolution. PSTrace sets ±(scan_range + amplitude).
+    _e_range: tuple[float, float] | None = None
+    if technique == "swv":
+        amp = float(merged.get("amplitude", 0.025))
+        e_min = float(merged.get("e_begin", -0.5)) - amp
+        e_max = float(merged.get("e_end", 0.5)) + amp
+        _e_range = (e_min, e_max)
+    elif technique in ("dpv", "cv", "lsv", "acv", "npv", "lsp"):
+        e_min = float(merged.get("e_begin", -0.5))
+        e_max = float(merged.get("e_end", 0.5))
+        _e_range = (min(e_min, e_max), max(e_min, e_max))
+
     # Build preamble
     if preamble_fn == _preamble_ocp:
         script_lines = _preamble_ocp()
+    elif preamble_fn == _preamble:
+        script_lines = _preamble(
+            merged, bandwidth=_bandwidth, mode=_pgstat_mode, e_range=_e_range,
+            fixed_range=_fixed_range,
+        )
     else:
         script_lines = preamble_fn(merged)
 
@@ -941,6 +1008,43 @@ def generate(
     # Pre-measurement equilibration wait (applied to all techniques
     # except PAD which has its own internal equilibration sequence)
     t_eq = float(merged.get("t_eq", 0.0))
+
+    # Techniques where _preamble() is used and cell_on must be deferred
+    # to generate() (EIS/OCP/GEIS/CP manage cell state themselves).
+    _needs_deferred_cell_on = preamble_fn == _preamble
+
+    def _start_potential_cmd() -> str | None:
+        """Return a set_e command for the measurement starting potential."""
+        if technique in ("pad", "ocp", "eis", "geis", "cp"):
+            return None
+        if "e_begin" in merged:
+            return f"set_e {_format_si(float(merged['e_begin']))}"
+        if "e_dc" in merged:
+            return f"set_e {_format_si(float(merged['e_dc']))}"
+        if technique == "msa":
+            return f"set_e {_format_si(float(merged.get('e_step_1', 0.0)))}"
+        return None
+
+    def _cell_on_and_equil() -> list[str]:
+        """Return [cell_on, set_e, wait t_eq] lines for standard preamble.
+
+        cell_on fires first (at 0 V default) so the DAC is live.
+        set_e is then issued against an active cell — firmware ignores
+        set_e while the cell is off, so reversing this order would leave
+        the electrode equilibrating at 0 V instead of e_begin.
+        Only applies to techniques using _preamble(); EIS/OCP/GEIS/CP
+        handle their own cell_on sequencing internally.
+        """
+        if not _needs_deferred_cell_on:
+            return []
+        out: list[str] = []
+        out.append("cell_on")
+        cmd = _start_potential_cmd()
+        if cmd:
+            out.append(cmd)
+        if t_eq > 0 and technique != "pad":
+            out.append(f"wait {_format_si(t_eq)}")
+        return out
 
     # MSA: communicate step×cycle count to the engine via n_scans so
     # the existing loop-counter logic (scan_counter >= n_scans → advance
@@ -977,10 +1081,15 @@ def generate(
                 insert_idx = idx + 1
         script_lines.insert(insert_idx, "var n")
 
-        # GPIO config
+        # GPIO config + first channel select so WE is connected before cell_on
         script_lines.extend(mux.gpio_config_script())
-
-        # Equilibration
+        first_addr = mux.channel_address(channels[0])
+        script_lines.append(f"set_gpio 0x{first_addr:03X}i")
+        if _needs_deferred_cell_on:
+            script_lines.append("cell_on")
+        e_dc_cmd = _start_potential_cmd()
+        if e_dc_cmd:
+            script_lines.append(e_dc_cmd)
         if t_eq > 0:
             script_lines.append(f"wait {_format_si(t_eq)}")
 
@@ -1001,27 +1110,27 @@ def generate(
 
     # -- Normal techniques -----------------------------------------------
     elif len(channels) == 1:
-        # Single channel: configure GPIO, select channel, run technique
+        # Single channel: configure GPIO, select channel, run technique.
+        # cell_on is deferred to after set_e so the potentiostat activates
+        # at the correct starting potential, not at 0 V against a floating WE.
         script_lines.extend(mux.gpio_config_script())
         script_lines.extend(mux.select_channel_script(channels[0]))
-        if t_eq > 0 and technique != "pad":
-            script_lines.append(f"wait {_format_si(t_eq)}")
+        script_lines.extend(_cell_on_and_equil())
         script_lines.extend(body)
     else:
         # Multi-channel: add loop variables if using compact pattern
         if mux._is_consecutive(channels):
             # Insert var i / var e after the existing var declarations
-            # Find insertion point (after last 'var' line)
             insert_idx = 0
             for idx, line in enumerate(script_lines):
                 if line.startswith("var "):
                     insert_idx = idx + 1
             script_lines.insert(insert_idx, "var e")
             script_lines.insert(insert_idx, "var i")
-        if t_eq > 0 and technique != "pad":
-            script_lines.append(f"wait {_format_si(t_eq)}")
+        # Prepend set_e + cell_on + wait per channel so each electrode
+        # equilibrates at the starting potential after GPIO switching.
         script_lines.extend(
-            mux.scan_channels_script_with_body(channels, body)
+            mux.scan_channels_script_with_body(channels, _cell_on_and_equil() + body)
         )
 
     # Postamble (safety: cell_off on finish)
